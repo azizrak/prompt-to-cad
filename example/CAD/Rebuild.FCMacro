@@ -1,0 +1,257 @@
+"""FreeCAD macro for the example carrier. Open this file in place and run it.
+It uses the supplied V2 STEP as the frozen upper body. The PCB and dummy
+are reference parts in Holder-V3.FCStd, excluded from the printable solid.
+The output is a new document and a new local folder on each run.
+"""
+
+from pathlib import Path
+from datetime import datetime
+import FreeCAD as A
+import Part as P
+import MeshPart
+import Mesh
+
+V = A.Vector
+O = V()
+X = V(1, 0, 0)
+Y = V(0, 1, 0)
+Z = V(0, 0, 1)
+# nominal full wrapped envelope and total clearances
+L, W, T = 24.0, 20.2, 3.5
+DX, DY, DZ = 0.70, 0.50, 0.50
+TOP = -2.85
+END = (L + DX) * 0.5
+WALL = (W + DY) * 0.5
+FLOOR = TOP - T - DZ
+BOTTOM = -8.42
+LEAF = 1.30
+LIP = 1.20
+# release leaf is slightly recessed relative to the static retaining ledges
+Y1, Y2 = -1.1, 5.40
+TONGUE = -15.55
+
+
+def bounds(s):
+    b = s.optimalBoundingBox()
+    return [round(x, 5) for x in [b.XMin, b.XMax, b.YMin, b.YMax, b.ZMin, b.ZMax]]
+
+
+def box(x, X, y, Y, z, Z):
+    return P.makeBox(X - x, Y - y, Z - z, V(x, y, z))
+
+
+def fil(s, r, match):
+    es = [e for e in s.Edges if match(e.CenterOfMass, e.BoundBox)]
+    if not es:
+        raise ValueError("missing fillet target")
+    return s.makeFillet(r, es)
+
+
+def prism(coords, axis, t0, t1):
+    pts = [V(*p[:axis], t0, *p[axis:]) for p in coords]
+    return P.Face(P.makePolygon(pts + [pts[0]])).extrude([X, Y, Z][axis] * (t1 - t0))
+
+
+def fuse(*args):
+    return args[0].multiFuse(list(args[1:])).removeSplitter()
+
+
+def check(s):
+    assert len(s.Solids) == 1 and s.isValid(), (len(s.Solids), s.Volume)
+    s.check(True)
+    return s.Solids[0]
+
+
+def printdir(s):
+    s = s.copy()
+    s.rotate(O, X, -90)
+    s.translate(V(0, 0, 12.25))
+    return s
+
+
+def battery():
+    return box(-L / 2, L / 2, -W / 2, W / 2, TOP - T - DZ / 2, TOP - DZ / 2)
+
+
+def rail(x1, x2, sign):
+    # Filleted retaining edges. Fixed rails take loads on both sides of the cell.
+    yout = 12.25 if sign > 0 else 12.04
+    profile = [
+        (WALL, TOP),
+        (yout, TOP),
+        (yout, BOTTOM),
+        (8.05, BOTTOM),
+        (8.05, FLOOR),
+        (WALL, FLOOR),
+    ]
+    shape = prism([(sign * y, z) for y, z in profile], 0, x1, x2)
+    shape = fil(shape, 0.40, lambda p, b: b.XLength > 2 and abs(abs(p.y) - 8.05) < 0.01)
+    shape = fil(
+        shape, 0.30, lambda p, b: abs(abs(p.y) - WALL) < 0.001 and b.ZLength > 2
+    )
+    return shape
+
+
+def keeper():
+    # Cantilever in the print plane. Gate release direction is -Z.
+    H = TOP - T + LIP
+    top = BOTTOM + LEAF
+    heel = END + 1.48
+    points = [
+        (TONGUE, BOTTOM),
+        (heel, BOTTOM),
+        (heel, TOP),
+        (END, TOP),
+        (END, FLOOR),
+        (END - 1.3, FLOOR),
+        (END - 2.35, top),
+        (-END, top),
+        (-END, H),
+        (TONGUE + 0.95, H),
+        (TONGUE, H - 1.28),
+    ]
+    s = prism(points, 1, Y1, Y2)
+
+    def corner(s, r, i):
+        x, z = points[i]
+        return fil(
+            s,
+            r,
+            lambda c, b: (
+                b.YLength > 3 and abs(c.x - x) < 0.001 and abs(c.z - z) < 0.001
+            ),
+        )
+
+    for i, r in [
+        (0, 0.52),
+        (1, 0.65),
+        (4, 0.21),
+        (5, 0.8),
+        (6, 1.4),
+        (7, 0.42),
+        (8, 0.32),
+        (9, 0.45),
+        (10, 0.38),
+    ]:
+        s = corner(s, r, i)
+
+    return s
+
+
+def stops():
+    # Broad end seats straddle the central opening. No projection into the lead mouth.
+    seats = []
+    for a, b in [(-8.6, -3.2), (6.7, 9.6)]:
+        t = box(END, END + 1.42, a, b, FLOOR, TOP)
+        t = fil(t, 0.40, lambda c, b: b.ZLength > 2 or abs(c.z - FLOOR) < 0.001)
+        seats.append(t)
+    return seats
+
+
+def design(path):
+    v2 = P.read(str(path)).Solids[0]
+    # Remove only the old lower fingers and the small bridge across the lower slot.
+    trim = box(-20, 20, -14, 14, -11, TOP)
+    stub = box(-7.42, 6.94, -12.6, -9.42, -3.0, -2.45)
+    short = box(-7.42, 6.14, -9.43, -9.03, -3.0, -2.45)
+    # V2 closed the earlier cable shoulder relief. Restore the recess with clearance for FDM.
+    plug = box(11.93, 19, -7.11, 7.11, -1.67, -1.25)
+    # Make a printable, clean bearing land at the old V2 lead-in notch.
+    lands = [
+        box(-11.15, -8.35, -11.0, -9.98, TOP, -2.71),
+        box(-12.15, -10.53, 9.95, 11.1, TOP, -2.73),
+    ]
+    parts = [
+        *lands,
+        rail(-12.15, 12.95, 1),
+        rail(-11.15, -6.0, -1),
+        rail(4.75, 10.34, -1),
+        keeper(),
+        *stops(),
+    ]
+    names = [
+        "Entry_land",
+        "Guide_land",
+        "Fixed_rail",
+        "Rear_shoe",
+        "Forward_shoe",
+        "Release_leaf",
+        "End_seat_A",
+        "End_seat_B",
+    ]
+    base = v2.cut([trim, stub, short, plug]).removeSplitter()
+    rest = fuse(base, *parts)
+    return v2, [trim, stub, short, plug], base, dict(zip(names, parts)), rest
+
+
+def rebuild():
+    folder = Path(__file__).resolve().parent
+    source = folder.parent / "Input" / "Carrier-V2.step"
+    if not source.is_file():
+        raise FileNotFoundError("Run the macro in example/CAD next to example/Input.")
+    v2, tools, base, parts, result = design(source)
+    check(result)
+    if result.common(battery()).Volume > 1e-6:
+        raise ValueError("Nominal battery clashes with the holder")
+    output = folder / ("Build-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+    output.mkdir()
+    doc = A.newDocument("Holder")
+
+    def feature(key, shape):
+        obj = doc.addObject("Part::Feature", key)
+        obj.Shape = shape
+        obj.Visibility = False
+        return obj
+
+    last = feature("SourceV2", v2)
+    for key, tool in zip(
+        ["TrimLower", "ClearRemainder", "PreserveDeck", "PlugRelief"], tools
+    ):
+        x, u, y, v, z, w = bounds(tool)
+        box = doc.addObject("Part::Box", key + "Tool")
+        box.Length, box.Width, box.Height = u - x, v - y, w - z
+        box.Placement = A.Placement(V(x, y, z), A.Rotation())
+        op = doc.addObject("Part::Cut", key)
+        op.Base = last
+        op.Tool = box
+        op.Refine = True
+        box.Visibility = last.Visibility = False
+        last = op
+    carrier = doc.addObject("Part::MultiFuse", "Carrier")
+    carrier.Shapes = [last] + [feature(key, shape) for key, shape in parts.items()]
+    carrier.Refine = True
+    last.Visibility = False
+    carrier.Visibility = True
+    doc.recompute()
+    check(carrier.Shape)
+    if abs(carrier.Shape.Volume - result.Volume) > 1e-4:
+        raise ValueError("Recompute mismatch")
+    if A.GuiUp:
+        import FreeCADGui as Gui
+
+        view = Gui.activeDocument().activeView()
+        view.viewAxonometric()
+        view.fitAll()
+    doc.saveAs(str(output / "Carrier.FCStd"))
+    result.exportStep(str(output / "Carrier.step"))
+    m = MeshPart.meshFromShape(
+        Shape=printdir(result),
+        LinearDeflection=0.009,
+        AngularDeflection=0.12,
+        Relative=False,
+    )
+    m.write(str(output / "Carrier.stl"))
+    imported = check(P.read(str(output / "Carrier.step")))
+    mesh = Mesh.Mesh(str(output / "Carrier.stl"))
+    if (
+        not mesh.isSolid()
+        or mesh.countComponents() != 1
+        or abs(imported.Volume - result.Volume) > 1e-4
+    ):
+        raise ValueError("Inspect the exported files before slicing.")
+    A.Console.PrintMessage(
+        f"Saved in {output}\nCarrier volume {imported.Volume:.3f} mm³. Print bounds {mesh.BoundBox}\n"
+    )
+
+
+rebuild()

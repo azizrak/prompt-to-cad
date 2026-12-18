@@ -1,0 +1,6 @@
+.DS_Store
+example/CAD/Build-*/
+*.FCStd[0-9]*
+*.FCStd.bak
+*.FCBak
+*.gcode
